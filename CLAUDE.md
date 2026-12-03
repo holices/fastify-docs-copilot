@@ -14,6 +14,7 @@ This is a portfolio project: code must be clean, tested and easy to explain.
 ## Commands
 - Start DB: `docker compose up -d`
 - Run tests: `uv run pytest`
+- Ingest docs: `uv run ingest` (reads `data/fastify/docs`, idempotent)
 - psql: `docker compose exec db psql -U copilot -d copilot`
 
 ## Data model
