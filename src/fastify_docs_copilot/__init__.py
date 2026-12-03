@@ -1,2 +1,1 @@
-def main() -> None:
-    print("Hello from fastify-docs-copilot!")
+"""RAG copilot for the Fastify docs."""

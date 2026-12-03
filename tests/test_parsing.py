@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from fastify_docs_copilot.documents import build_url, load_document, sha256_hex
+from fastify_docs_copilot.documents import build_url, load_document, record_hash
 from fastify_docs_copilot.markdown import clean_markdown, extract_headings, extract_title
 
 
@@ -11,7 +11,7 @@ def test_load_document_extracts_title_headings_and_url(fixtures_root: Path) -> N
 
     assert doc.source_path == "docs/Reference/Routes.md"
     assert doc.url == "https://fastify.dev/docs/latest/Reference/Routes/"
-    # The page has no real H1 (only the "Fastify" banner), so the file name wins.
+    # No real H1 (only the "Fastify" banner), so the first heading (an H2) wins.
     assert doc.title == "Routes"
     assert doc.headings == [
         {
@@ -30,7 +30,22 @@ def test_load_document_extracts_title_headings_and_url(fixtures_root: Path) -> N
             ],
         }
     ]
-    assert doc.content_hash == sha256_hex(doc.content)
+    assert doc.content_hash == record_hash(
+        url=doc.url, title=doc.title, headings=doc.headings, content=doc.content
+    )
+
+
+def test_record_hash_covers_every_stored_field() -> None:
+    base = {"url": "u", "title": "T", "headings": [], "content": "body\n"}
+    variants = [
+        {**base, "url": "u2"},
+        {**base, "title": "T2"},
+        {**base, "headings": [{"level": 1, "text": "T", "children": []}]},
+        {**base, "content": "body 2\n"},
+    ]
+
+    assert record_hash(**base) == record_hash(**dict(base))
+    assert all(record_hash(**variant) != record_hash(**base) for variant in variants)
 
 
 def test_load_document_uses_first_markdown_h1_as_title(fixtures_root: Path) -> None:
@@ -81,8 +96,24 @@ def test_headings_skip_levels_and_strip_inline_markup() -> None:
     ]
 
 
-def test_title_falls_back_when_there_is_no_h1() -> None:
-    assert extract_title(extract_headings("## Only H2\n"), fallback="Routes") == "Routes"
+def test_doc_starting_with_h2_takes_its_title_from_that_h2(tmp_path: Path) -> None:
+    path = tmp_path / "docs" / "Reference" / "Server.md"
+    path.parent.mkdir(parents=True)
+    path.write_text('<h1 align="center">Fastify</h1>\n\n## Factory\n\n### Options\n')
+
+    doc = load_document(path, tmp_path)
+
+    assert doc.title == "Factory"
+
+
+def test_first_h1_wins_over_an_earlier_lower_level_heading() -> None:
+    headings = extract_headings("## Intro\n\n# Real Title\n")
+
+    assert extract_title(headings, fallback="file") == "Real Title"
+
+
+def test_title_falls_back_to_file_name_when_there_are_no_headings() -> None:
+    assert extract_title(extract_headings("Just a paragraph.\n"), fallback="Routes") == "Routes"
 
 
 @pytest.mark.parametrize(

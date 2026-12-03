@@ -1,6 +1,7 @@
 """Turn Markdown files on disk into `Document` records ready to store."""
 
 import hashlib
+import json
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
@@ -34,13 +35,29 @@ def load_document(path: Path, root: Path) -> Document:
     source_path = path.relative_to(root).as_posix()
     content = clean_markdown(path.read_text(encoding="utf-8"))
     headings = extract_headings(content)
+    url = build_url(source_path)
+    title = extract_title(headings, fallback=title_from_filename(path))
     return Document(
         source_path=source_path,
-        url=build_url(source_path),
-        title=extract_title(headings, fallback=title_from_filename(path)),
+        url=url,
+        title=title,
         headings=headings,
         content=content,
-        content_hash=sha256_hex(content),
+        content_hash=record_hash(url=url, title=title, headings=headings, content=content),
+    )
+
+
+def record_hash(*, url: str, title: str, headings: list[Heading], content: str) -> str:
+    """sha256 over every stored field derived from the file, not just its content.
+
+    A change in the parsing logic (title, url, headings) therefore changes the
+    hash and the row gets updated, even if the Markdown file itself did not.
+    Canonical JSON (sorted keys, fixed separators) keeps the hash deterministic
+    and unambiguous between fields.
+    """
+    payload = {"url": url, "title": title, "headings": headings, "content": content}
+    return sha256_hex(
+        json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
     )
 
 

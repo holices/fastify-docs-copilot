@@ -1,7 +1,7 @@
 [project]
 name = "fastify-docs-copilot"
 version = "0.1.0"
-description = "Add your description here"
+description = "RAG copilot that answers questions about the Fastify docs with cited sources, measured with evals."
 readme = "README.md"
 authors = [
     { name = "Holices Sanson" }
@@ -13,7 +13,6 @@ dependencies = [
 ]
 
 [project.scripts]
-fastify-docs-copilot = "fastify_docs_copilot:main"
 ingest = "fastify_docs_copilot.ingest:main"
 
 [build-system]

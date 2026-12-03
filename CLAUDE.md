@@ -27,8 +27,14 @@ This is a portfolio project: code must be clean, tested and easy to explain.
 | title        | text        |                                        |
 | headings     | jsonb       | heading hierarchy                      |
 | content      | text        | clean markdown                         |
-| content_hash | text        | sha256, makes ingestion idempotent     |
+| content_hash | text        | sha256 of the full record (see below)  |
 | ingested_at  | timestamptz | default now()                          |
+
+`content_hash` is the sha256 of canonical JSON of `url`, `title`, `headings`
+and `content` (not just the file content). Ingestion skips a row only when
+this hash is unchanged, so a change in the parsing logic updates existing rows
+without manual intervention. Changing which fields are hashed (or how) will
+update every row once on the next run.
 
 ## Conventions
 - Code lives in `src/fastify_docs_copilot/`, tests in `tests/`

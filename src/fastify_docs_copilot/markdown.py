@@ -6,6 +6,7 @@ even when the fence is indented inside a list item.
 """
 
 import re
+from collections.abc import Iterator
 from typing import TypedDict
 
 from markdown_it import MarkdownIt
@@ -71,12 +72,19 @@ def extract_headings(markdown: str) -> list[Heading]:
 
 
 def extract_title(headings: list[Heading], fallback: str) -> str:
-    """Return the text of the first H1, or `fallback` when there is none."""
-    # An H1 can never be nested under another heading, so roots are enough.
-    return next(
-        (h["text"] for h in headings if h["level"] == 1 and h["text"]),
-        fallback,
-    )
+    """Return the first H1, else the first heading of any level, else `fallback`."""
+    ordered = [h for h in iter_headings(headings) if h["text"]]
+    first_h1 = next((h["text"] for h in ordered if h["level"] == 1), None)
+    if first_h1:
+        return first_h1
+    return ordered[0]["text"] if ordered else fallback
+
+
+def iter_headings(headings: list[Heading]) -> Iterator[Heading]:
+    """Yield every heading of the tree in document order (depth-first)."""
+    for heading in headings:
+        yield heading
+        yield from iter_headings(heading["children"])
 
 
 def _split_code_segments(text: str) -> list[tuple[bool, str]]:

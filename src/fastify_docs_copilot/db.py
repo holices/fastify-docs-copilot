@@ -1,7 +1,7 @@
 """PostgreSQL access for the `documents` table (psycopg 3)."""
 
 import os
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 
 import psycopg
 from psycopg.types.json import Jsonb
@@ -67,3 +67,11 @@ def upsert_documents(conn: psycopg.Connection, documents: Iterable[Document]) ->
         return
     with conn.cursor() as cur:
         cur.executemany(UPSERT_DOCUMENT, params)
+
+
+def delete_documents(conn: psycopg.Connection, source_paths: Sequence[str]) -> None:
+    if not source_paths:
+        return
+    conn.execute(
+        "DELETE FROM documents WHERE source_path = ANY(%s)", (list(source_paths),)
+    )
