@@ -1,4 +1,3 @@
-import shutil
 from pathlib import Path
 
 import psycopg
@@ -6,20 +5,13 @@ import pytest
 
 from fastify_docs_copilot.chunking import chunk_document
 from fastify_docs_copilot.documents import discover_markdown_files, load_document
+from fastify_docs_copilot.embedding_input import build_document_input, input_hash
 from fastify_docs_copilot.ingest import (
     NoMarkdownFilesError,
     ingest,
     plan_changes,
     plan_rechunk,
 )
-
-
-@pytest.fixture
-def docs_dir(fixtures_root: Path, tmp_path: Path) -> Path:
-    """A writable copy of the fixture docs, so tests can edit files."""
-    target = tmp_path / "fastify" / "docs"
-    shutil.copytree(fixtures_root / "docs", target)
-    return target
 
 
 def doc_count(docs_dir: Path) -> int:
@@ -65,8 +57,9 @@ def test_running_twice_creates_no_duplicates(
     assert (first.inserted, first.rechunked_docs, first.chunks_written) == (total, total, chunks)
     assert second.summary() == (
         f"inserted: 0 / updated: 0 / unchanged: {total} / deleted: 0 / "
-        f"rechunked docs: 0 / chunks written: 0 (total: {chunks})"
+        f"rechunked docs: 0 / chunks written: 0 (total: {chunks}) / inputs changed: 0"
     )
+    assert first.inputs_changed == chunks
     assert count_rows(conn) == (total, total)
 
 
@@ -190,3 +183,22 @@ def test_plan_rechunk_keeps_only_documents_whose_chunks_differ(fixtures_root: Pa
     to_rechunk = plan_rechunk(chunks_by_path, stored)
 
     assert sorted(to_rechunk) == ["docs/Guides/Getting-Started.md", "docs/index.md"]
+
+
+def test_ingest_sets_the_embedding_input_hash_of_every_chunk(
+    conn: psycopg.Connection, docs_dir: Path
+) -> None:
+    ingest(conn, docs_dir)
+
+    rows = conn.execute(
+        """
+        SELECT d.title, c.heading_path, c.content, c.input_hash
+        FROM chunks c JOIN documents d ON d.id = c.document_id
+        """
+    ).fetchall()
+
+    assert rows
+    assert all(
+        stored == input_hash(build_document_input(title, path, content))
+        for title, path, content, stored in rows
+    )

@@ -1,3 +1,4 @@
+import shutil
 import uuid
 from collections.abc import Iterator
 from pathlib import Path
@@ -16,6 +17,14 @@ def fixtures_root() -> Path:
 
 
 @pytest.fixture
+def docs_dir(fixtures_root: Path, tmp_path: Path) -> Path:
+    """A writable copy of the fixture docs, so tests can edit files."""
+    target = tmp_path / "fastify" / "docs"
+    shutil.copytree(fixtures_root / "docs", target)
+    return target
+
+
+@pytest.fixture
 def conn() -> Iterator[psycopg.Connection]:
     """A connection whose `search_path` points at a throwaway schema.
 
@@ -30,7 +39,9 @@ def conn() -> Iterator[psycopg.Connection]:
     schema = f"test_{uuid.uuid4().hex}"
     with connection:
         connection.execute(f'CREATE SCHEMA "{schema}"')
-        connection.execute(f'SET search_path TO "{schema}"')
+        # `public` second: tables resolve to the test schema first, while the
+        # pgvector `vector` type (installed in public) stays visible.
+        connection.execute(f'SET search_path TO "{schema}", public')
         try:
             yield connection
         finally:

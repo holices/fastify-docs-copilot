@@ -4,6 +4,9 @@ The `documents` table mirrors `docs_dir`: new files are inserted, changed
 files updated, unchanged files skipped and rows for removed files deleted.
 The `chunks` table mirrors the chunker's output: a document is re-chunked
 only when its freshly computed chunks differ from the stored ones.
+`chunks.input_hash` links each chunk to its embedding input (title, heading
+path, content). Ingest keeps it current so a title change can never leave a
+chunk joined to a stale vector. Ingest never calls the embedding model.
 """
 
 import argparse
@@ -15,6 +18,7 @@ import psycopg
 
 from fastify_docs_copilot.chunking import Chunk, chunk_document
 from fastify_docs_copilot.db import (
+    ChunkKey,
     count_chunks,
     database_url,
     delete_documents,
@@ -22,7 +26,9 @@ from fastify_docs_copilot.db import (
     fetch_chunk_hashes,
     fetch_content_hashes,
     fetch_document_ids,
+    fetch_input_hashes,
     replace_chunks,
+    update_input_hashes,
     upsert_documents,
 )
 from fastify_docs_copilot.documents import (
@@ -30,6 +36,7 @@ from fastify_docs_copilot.documents import (
     discover_markdown_files,
     load_document,
 )
+from fastify_docs_copilot.embedding_input import build_document_input, input_hash
 
 DEFAULT_DOCS_DIR = Path("data/fastify/docs")
 
@@ -57,13 +64,15 @@ class IngestReport:
     rechunked_docs: int
     chunks_written: int
     total_chunks: int
+    inputs_changed: int
 
     def summary(self) -> str:
         return (
             f"inserted: {self.inserted} / updated: {self.updated} / "
             f"unchanged: {self.unchanged} / deleted: {self.deleted} / "
             f"rechunked docs: {self.rechunked_docs} / "
-            f"chunks written: {self.chunks_written} (total: {self.total_chunks})"
+            f"chunks written: {self.chunks_written} (total: {self.total_chunks}) / "
+            f"inputs changed: {self.inputs_changed}"
         )
 
 
@@ -100,6 +109,26 @@ def plan_rechunk(
     }
 
 
+def expected_input_hashes(
+    documents: Sequence[Document], chunks_by_path: Mapping[str, list[Chunk]]
+) -> dict[ChunkKey, str]:
+    """The embedding input hash every chunk should have. Pure."""
+    return {
+        (doc.source_path, chunk.chunk_index): input_hash(
+            build_document_input(doc.title, chunk.heading_path, chunk.content)
+        )
+        for doc in documents
+        for chunk in chunks_by_path[doc.source_path]
+    }
+
+
+def plan_input_hashes(
+    expected: Mapping[ChunkKey, str], stored: Mapping[ChunkKey, str | None]
+) -> dict[ChunkKey, str]:
+    """Keep the chunks whose stored input hash is missing or different. Pure."""
+    return {key: value for key, value in expected.items() if stored.get(key) != value}
+
+
 def ingest(conn: psycopg.Connection, docs_dir: Path) -> IngestReport:
     """Sync `docs_dir` into `documents` and `chunks`, in one transaction.
 
@@ -126,6 +155,11 @@ def ingest(conn: psycopg.Connection, docs_dir: Path) -> IngestReport:
         written = replace_chunks(conn, {ids[path]: chunks for path, chunks in to_rechunk.items()})
         total = count_chunks(conn)
 
+        changed_inputs = plan_input_hashes(
+            expected_input_hashes(documents, chunks_by_path), fetch_input_hashes(conn)
+        )
+        update_input_hashes(conn, changed_inputs)
+
     return IngestReport(
         inserted=len(plan.to_insert),
         updated=len(plan.to_update),
@@ -134,6 +168,7 @@ def ingest(conn: psycopg.Connection, docs_dir: Path) -> IngestReport:
         rechunked_docs=len(to_rechunk),
         chunks_written=written,
         total_chunks=total,
+        inputs_changed=len(changed_inputs),
     )
 
 

@@ -8,14 +8,20 @@ This is a portfolio project: code must be clean, tested and easy to explain.
 ## Stack
 - Python 3.12, managed with uv (`uv add`, `uv run`)
 - PostgreSQL 17 + pgvector via Docker Compose (host port 5433)
+- Ollama (local) for embeddings: nomic-embed-text v1.5, 768 dimensions
 - pytest for tests
 - FastAPI for the API (later phase)
 
 ## Commands
 - Start DB: `docker compose up -d`
 - Run tests: `uv run pytest`
-- Ingest docs: `uv run ingest` (reads `data/fastify/docs`, idempotent)
+- Ingest docs: `uv run ingest` (reads `data/fastify/docs`, idempotent, database-only)
+- Embed chunks: `uv run embed` (needs Ollama + `ollama pull nomic-embed-text:v1.5`)
 - psql: `docker compose exec db psql -U copilot -d copilot`
+
+Env vars (with defaults): `DATABASE_URL`
+(`postgresql://copilot:copilot@localhost:5433/copilot`), `OLLAMA_URL`
+(`http://localhost:11434`), `EMBED_MODEL` (`nomic-embed-text:v1.5`).
 
 ## Data model
 ### documents
@@ -62,8 +68,46 @@ Re-chunking: each ingest run chunks every document and re-chunks only those
 whose chunk hashes differ from the stored ones (new or changed docs, docs
 never chunked, chunker or config changes). A re-chunked document's chunks are
 all deleted and re-inserted, so **every chunk of that document gets a new
-id**, even the unchanged ones. The embeddings phase must therefore reuse
-embeddings by chunk `content_hash`, never by chunk `id`.
+id**, even the unchanged ones. Embeddings are therefore never keyed by chunk
+`id` (nor by chunk `content_hash`, which does not cover the document title):
+see `input_hash` below.
+
+`chunks.input_hash` (text, nullable only for the `ALTER` migration) is the
+sha256 of the exact text sent to the embedding model (see `embeddings`). It is
+**owned by ingest**: every run recomputes it for every chunk and updates the
+rows where it differs, in the same transaction. A title-only change therefore
+re-points the chunk at once: the join to `embeddings` finds nothing ("not
+embedded yet") until `uv run embed` runs, instead of returning a stale vector.
+
+### embeddings (a cache)
+| column     | type        | notes                                             |
+|------------|-------------|---------------------------------------------------|
+| model      | text        | e.g. `nomic-embed-text:v1.5` (a pinned tag)       |
+| input_hash | text        | sha256 of the exact model input                   |
+| embedding  | vector(768) | fixed dimension: a future index needs one         |
+| truncated  | boolean     | input exceeded the model context and was cut      |
+| created_at | timestamptz | default now()                                     |
+
+Primary key (model, input_hash). Join: `chunks.input_hash = embeddings.input_hash
+AND embeddings.model = <current model>`.
+
+Model input (`src/fastify_docs_copilot/embedding_input.py`, shared by ingest
+and embed): `search_document: {title} > {heading_path}\n\n{content}` (no
+` > ` when `heading_path` is empty). nomic-embed-text requires the
+`search_document: ` / `search_query: ` task prefixes. The hash covers the
+prefix, so changing the format re-embeds everything once.
+
+`uv run embed` rebuilds each chunk's input, aborts if it no longer matches
+`chunks.input_hash` (run ingest first), embeds only (model, input_hash) pairs
+missing from the cache in batches of 32 sent to Ollama with
+`truncate: false`, and commits per batch so an interrupted run resumes. An
+input over the context window (Ollama advertises 2K for this model) is
+embedded truncated, flagged, and listed on every run. Old rows (previous
+titles or models) stay in the cache; pruning is not implemented.
+
+**No vector index yet (decision to revisit with evals):** at ~700 vectors an
+exact scan is fast and gives exact results. Add HNSW only if evals show
+latency matters at a larger corpus; an index trades recall for speed.
 
 ## Conventions
 - Code lives in `src/fastify_docs_copilot/`, tests in `tests/`
