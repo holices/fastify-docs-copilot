@@ -4,8 +4,14 @@ from pathlib import Path
 import psycopg
 import pytest
 
+from fastify_docs_copilot.chunking import chunk_document
 from fastify_docs_copilot.documents import discover_markdown_files, load_document
-from fastify_docs_copilot.ingest import NoMarkdownFilesError, ingest, plan_changes
+from fastify_docs_copilot.ingest import (
+    NoMarkdownFilesError,
+    ingest,
+    plan_changes,
+    plan_rechunk,
+)
 
 
 @pytest.fixture
@@ -16,6 +22,17 @@ def docs_dir(fixtures_root: Path, tmp_path: Path) -> Path:
     return target
 
 
+def doc_count(docs_dir: Path) -> int:
+    return len(discover_markdown_files(docs_dir))
+
+
+def expected_chunks(docs_dir: Path) -> int:
+    return sum(
+        len(chunk_document(load_document(path, docs_dir.parent)))
+        for path in discover_markdown_files(docs_dir)
+    )
+
+
 def count_rows(conn: psycopg.Connection) -> tuple[int, int]:
     row = conn.execute(
         "SELECT count(*), count(DISTINCT source_path) FROM documents"
@@ -24,42 +41,72 @@ def count_rows(conn: psycopg.Connection) -> tuple[int, int]:
     return row[0], row[1]
 
 
+def chunk_rows(conn: psycopg.Connection, source_path: str | None = None) -> list[tuple]:
+    """Every stored chunk, ids included, in a stable order."""
+    return conn.execute(
+        """
+        SELECT c.id, d.source_path, c.chunk_index, c.heading_path, c.content_hash
+        FROM chunks c JOIN documents d ON d.id = c.document_id
+        WHERE %(path)s::text IS NULL OR d.source_path = %(path)s
+        ORDER BY d.source_path, c.chunk_index
+        """,
+        {"path": source_path},
+    ).fetchall()
+
+
 def test_running_twice_creates_no_duplicates(
     conn: psycopg.Connection, docs_dir: Path
 ) -> None:
-    total = len(discover_markdown_files(docs_dir))
+    total, chunks = doc_count(docs_dir), expected_chunks(docs_dir)
 
     first = ingest(conn, docs_dir)
     second = ingest(conn, docs_dir)
 
-    assert first.summary() == f"inserted: {total} / updated: 0 / unchanged: 0 / deleted: 0"
-    assert second.summary() == f"inserted: 0 / updated: 0 / unchanged: {total} / deleted: 0"
+    assert (first.inserted, first.rechunked_docs, first.chunks_written) == (total, total, chunks)
+    assert second.summary() == (
+        f"inserted: 0 / updated: 0 / unchanged: {total} / deleted: 0 / "
+        f"rechunked docs: 0 / chunks written: 0 (total: {chunks})"
+    )
     assert count_rows(conn) == (total, total)
 
 
-def test_changed_file_is_updated_in_place(
+def test_running_twice_does_not_change_chunks(
     conn: psycopg.Connection, docs_dir: Path
 ) -> None:
-    total = len(discover_markdown_files(docs_dir))
     ingest(conn, docs_dir)
+    before = chunk_rows(conn)
+
+    ingest(conn, docs_dir)
+
+    assert chunk_rows(conn) == before  # same rows, same ids: nothing rewritten
+    assert len(before) == expected_chunks(docs_dir)
+
+
+def test_changed_file_is_updated_and_only_it_is_rechunked(
+    conn: psycopg.Connection, docs_dir: Path
+) -> None:
+    total = doc_count(docs_dir)
+    ingest(conn, docs_dir)
+    untouched = chunk_rows(conn, "docs/Guides/Getting-Started.md")
     routes = docs_dir / "Reference" / "Routes.md"
     routes.write_text(routes.read_text() + "\nA new paragraph.\n")
 
-    plan = ingest(conn, docs_dir)
+    report = ingest(conn, docs_dir)
 
-    assert plan.summary() == f"inserted: 0 / updated: 1 / unchanged: {total - 1} / deleted: 0"
+    assert (report.updated, report.unchanged, report.rechunked_docs) == (1, total - 1, 1)
     assert count_rows(conn) == (total, total)
     row = conn.execute(
         "SELECT content FROM documents WHERE source_path = %s",
         ("docs/Reference/Routes.md",),
     ).fetchone()
     assert row is not None and row[0].endswith("A new paragraph.\n")
+    assert chunk_rows(conn, "docs/Guides/Getting-Started.md") == untouched
 
 
 def test_parsing_change_updates_rows_even_if_files_are_unchanged(
     conn: psycopg.Connection, docs_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    total = len(discover_markdown_files(docs_dir))
+    total = doc_count(docs_dir)
     ingest(conn, docs_dir)
     # Simulate a new title-extraction rule; no file on disk is touched.
     monkeypatch.setattr(
@@ -67,9 +114,10 @@ def test_parsing_change_updates_rows_even_if_files_are_unchanged(
         lambda headings, fallback: f"New rule: {fallback}",
     )
 
-    plan = ingest(conn, docs_dir)
+    report = ingest(conn, docs_dir)
 
-    assert plan.summary() == f"inserted: 0 / updated: {total} / unchanged: 0 / deleted: 0"
+    assert (report.updated, report.unchanged) == (total, 0)
+    assert report.rechunked_docs == 0  # titles are not part of the chunks
     row = conn.execute(
         "SELECT title FROM documents WHERE source_path = %s",
         ("docs/Reference/Routes.md",),
@@ -77,25 +125,27 @@ def test_parsing_change_updates_rows_even_if_files_are_unchanged(
     assert row == ("New rule: Routes",)
 
 
-def test_removed_file_is_deleted(conn: psycopg.Connection, docs_dir: Path) -> None:
-    total = len(discover_markdown_files(docs_dir))
+def test_removed_file_is_deleted_with_its_chunks(
+    conn: psycopg.Connection, docs_dir: Path
+) -> None:
+    total = doc_count(docs_dir)
     ingest(conn, docs_dir)
+    routes_chunks = len(chunk_rows(conn, "docs/Reference/Routes.md"))
+    chunks_before = len(chunk_rows(conn))
     (docs_dir / "Reference" / "Routes.md").unlink()
 
-    plan = ingest(conn, docs_dir)
+    report = ingest(conn, docs_dir)
 
-    assert plan.summary() == f"inserted: 0 / updated: 0 / unchanged: {total - 1} / deleted: 1"
+    assert (report.deleted, report.unchanged, report.rechunked_docs) == (1, total - 1, 0)
     assert count_rows(conn) == (total - 1, total - 1)
-    row = conn.execute(
-        "SELECT 1 FROM documents WHERE source_path = %s", ("docs/Reference/Routes.md",)
-    ).fetchone()
-    assert row is None
+    assert routes_chunks > 0
+    assert report.total_chunks == chunks_before - routes_chunks  # ON DELETE CASCADE
 
 
 def test_empty_docs_dir_aborts_without_deleting(
     conn: psycopg.Connection, docs_dir: Path, tmp_path: Path
 ) -> None:
-    total = len(discover_markdown_files(docs_dir))
+    total = doc_count(docs_dir)
     ingest(conn, docs_dir)
     empty_dir = tmp_path / "empty" / "docs"
     empty_dir.mkdir(parents=True)
@@ -124,3 +174,19 @@ def test_plan_changes_classifies_by_hash(fixtures_root: Path) -> None:
     assert plan.to_update == [started]
     assert plan.to_insert == [new]
     assert plan.to_delete == ["docs/Reference/Removed.md"]
+
+
+def test_plan_rechunk_keeps_only_documents_whose_chunks_differ(fixtures_root: Path) -> None:
+    chunks_by_path = {
+        path: chunk_document(load_document(fixtures_root / path, fixtures_root))
+        for path in ("docs/Reference/Routes.md", "docs/Guides/Getting-Started.md", "docs/index.md")
+    }
+    stored = {
+        "docs/Reference/Routes.md": [c.content_hash for c in chunks_by_path["docs/Reference/Routes.md"]],
+        "docs/Guides/Getting-Started.md": ["stale"],
+        # docs/index.md was never chunked
+    }
+
+    to_rechunk = plan_rechunk(chunks_by_path, stored)
+
+    assert sorted(to_rechunk) == ["docs/Guides/Getting-Started.md", "docs/index.md"]

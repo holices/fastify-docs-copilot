@@ -36,6 +36,35 @@ this hash is unchanged, so a change in the parsing logic updates existing rows
 without manual intervention. Changing which fields are hashed (or how) will
 update every row once on the next run.
 
+### chunks
+| column       | type      | notes                                           |
+|--------------|-----------|-------------------------------------------------|
+| id           | bigserial | primary key; NOT stable across re-chunking      |
+| document_id  | bigint    | FK documents(id) ON DELETE CASCADE              |
+| chunk_index  | integer   | position in the document; unique per document   |
+| heading_path | text      | e.g. `Instance > Server Methods > listen`, `""` before the first heading |
+| content      | text      | raw markdown slice of the document              |
+| token_count  | integer   | estimate: ceil(len(content) / 4)                |
+| content_hash | text      | sha256 of canonical JSON of heading_path + content |
+
+Unique (document_id, chunk_index).
+
+Chunking (`src/fastify_docs_copilot/chunking.py`, pure, all limits in `ChunkConfig`):
+- Always split at H1–H3. A section over `max_tokens` (800) is split at its
+  next deeper heading level (H4, H5…), then into top-level blocks packed up
+  to `target_tokens` (400) with ~`overlap_tokens` (50) of trailing lines
+  repeated. An oversized list splits by item, an oversized table by rows
+  (header repeated in each piece), anything else by lines.
+- Code blocks are never split, even above `max_tokens`. Chunks never span
+  two headings, so `heading_path` is exact.
+
+Re-chunking: each ingest run chunks every document and re-chunks only those
+whose chunk hashes differ from the stored ones (new or changed docs, docs
+never chunked, chunker or config changes). A re-chunked document's chunks are
+all deleted and re-inserted, so **every chunk of that document gets a new
+id**, even the unchanged ones. The embeddings phase must therefore reuse
+embeddings by chunk `content_hash`, never by chunk `id`.
+
 ## Conventions
 - Code lives in `src/fastify_docs_copilot/`, tests in `tests/`
 - Type hints everywhere; small, focused functions

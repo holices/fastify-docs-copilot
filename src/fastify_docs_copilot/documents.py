@@ -1,10 +1,9 @@
 """Turn Markdown files on disk into `Document` records ready to store."""
 
-import hashlib
-import json
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
+from fastify_docs_copilot.hashing import canonical_hash
 from fastify_docs_copilot.markdown import (
     Heading,
     clean_markdown,
@@ -55,9 +54,8 @@ def record_hash(*, url: str, title: str, headings: list[Heading], content: str) 
     Canonical JSON (sorted keys, fixed separators) keeps the hash deterministic
     and unambiguous between fields.
     """
-    payload = {"url": url, "title": title, "headings": headings, "content": content}
-    return sha256_hex(
-        json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return canonical_hash(
+        {"url": url, "title": title, "headings": headings, "content": content}
     )
 
 
@@ -76,7 +74,3 @@ def build_url(source_path: str) -> str:
 def title_from_filename(path: Path) -> str:
     """`Write-Type-Provider.md` -> `Write Type Provider`."""
     return path.stem.replace("-", " ")
-
-
-def sha256_hex(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()

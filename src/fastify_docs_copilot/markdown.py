@@ -7,7 +7,7 @@ even when the fence is indented inside a list item.
 
 import re
 from collections.abc import Iterator
-from typing import TypedDict
+from typing import NamedTuple, TypedDict
 
 from markdown_it import MarkdownIt
 from markdown_it.token import Token
@@ -16,7 +16,8 @@ from markdown_it.token import Token
 # site chrome, not the page title, so it is dropped during cleaning.
 SITE_BANNER = "Fastify"
 
-_parser = MarkdownIt("commonmark")
+# CommonMark plus GFM tables, so table rows can be told apart when chunking.
+_parser = MarkdownIt("commonmark").enable("table")
 
 _HTML_COMMENT = re.compile(r"<!--.*?-->", re.DOTALL)
 _ANCHOR = re.compile(r"<a\s+(?:id|name)=\"[^\"]*\"\s*>(.*?)</a>", re.IGNORECASE)
@@ -30,6 +31,43 @@ class Heading(TypedDict):
     level: int
     text: str
     children: list["Heading"]
+
+
+class HeadingLine(NamedTuple):
+    """A heading and where it sits: `line` is 0-based in the source text."""
+
+    line: int
+    level: int
+    text: str
+    nested: bool  # inside a list item or blockquote, not a section boundary
+
+
+def parse(markdown: str) -> list[Token]:
+    """Parse into markdown-it block tokens; `token.map` holds line ranges."""
+    return _parser.parse(markdown)
+
+
+def heading_lines(tokens: list[Token]) -> list[HeadingLine]:
+    """Return every heading in document order, with its line number."""
+    return [
+        HeadingLine(
+            line=token.map[0],
+            level=int(token.tag[1:]),
+            text=_plain_text(tokens[index + 1]),
+            nested=token.level > 0,
+        )
+        for index, token in enumerate(tokens)
+        if token.type == "heading_open" and token.map
+    ]
+
+
+def code_line_ranges(tokens: list[Token]) -> list[tuple[int, int]]:
+    """Return [start, end) line ranges of fenced and indented code blocks."""
+    return [
+        (token.map[0], token.map[1])
+        for token in tokens
+        if token.type in ("fence", "code_block") and token.map
+    ]
 
 
 def clean_markdown(raw: str) -> str:
@@ -53,17 +91,10 @@ def extract_headings(markdown: str) -> list[Heading]:
     A heading becomes a child of the closest previous heading with a lower
     level, so skipped levels (H2 followed by H4) still nest correctly.
     """
-    tokens = _parser.parse(markdown)
     roots: list[Heading] = []
     stack: list[Heading] = []
-    for index, token in enumerate(tokens):
-        if token.type != "heading_open":
-            continue
-        heading: Heading = {
-            "level": int(token.tag[1:]),
-            "text": _plain_text(tokens[index + 1]),
-            "children": [],
-        }
+    for line in heading_lines(parse(markdown)):
+        heading: Heading = {"level": line.level, "text": line.text, "children": []}
         while stack and stack[-1]["level"] >= heading["level"]:
             stack.pop()
         (stack[-1]["children"] if stack else roots).append(heading)
@@ -92,7 +123,7 @@ def _split_code_segments(text: str) -> list[tuple[bool, str]]:
     lines = text.splitlines(keepends=True)
     segments: list[tuple[bool, str]] = []
     cursor = 0
-    for start, end in _code_line_ranges(text):
+    for start, end in code_line_ranges(parse(text)):
         if start > cursor:
             segments.append((False, "".join(lines[cursor:start])))
         segments.append((True, "".join(lines[start:end])))
@@ -100,15 +131,6 @@ def _split_code_segments(text: str) -> list[tuple[bool, str]]:
     if cursor < len(lines):
         segments.append((False, "".join(lines[cursor:])))
     return segments
-
-
-def _code_line_ranges(text: str) -> list[tuple[int, int]]:
-    """Return [start, end) line ranges of fenced and indented code blocks."""
-    return [
-        (token.map[0], token.map[1])
-        for token in _parser.parse(text)
-        if token.type in ("fence", "code_block") and token.map
-    ]
 
 
 def _clean_prose(text: str) -> str:

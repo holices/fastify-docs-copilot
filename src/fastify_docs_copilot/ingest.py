@@ -2,20 +2,27 @@
 
 The `documents` table mirrors `docs_dir`: new files are inserted, changed
 files updated, unchanged files skipped and rows for removed files deleted.
+The `chunks` table mirrors the chunker's output: a document is re-chunked
+only when its freshly computed chunks differ from the stored ones.
 """
 
 import argparse
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import psycopg
 
+from fastify_docs_copilot.chunking import Chunk, chunk_document
 from fastify_docs_copilot.db import (
+    count_chunks,
     database_url,
     delete_documents,
     ensure_schema,
+    fetch_chunk_hashes,
     fetch_content_hashes,
+    fetch_document_ids,
+    replace_chunks,
     upsert_documents,
 )
 from fastify_docs_copilot.documents import (
@@ -40,12 +47,23 @@ class IngestPlan:
     unchanged: list[Document] = field(default_factory=list)
     to_delete: list[str] = field(default_factory=list)  # source paths
 
+
+@dataclass(frozen=True)
+class IngestReport:
+    inserted: int
+    updated: int
+    unchanged: int
+    deleted: int
+    rechunked_docs: int
+    chunks_written: int
+    total_chunks: int
+
     def summary(self) -> str:
         return (
-            f"inserted: {len(self.to_insert)} / "
-            f"updated: {len(self.to_update)} / "
-            f"unchanged: {len(self.unchanged)} / "
-            f"deleted: {len(self.to_delete)}"
+            f"inserted: {self.inserted} / updated: {self.updated} / "
+            f"unchanged: {self.unchanged} / deleted: {self.deleted} / "
+            f"rechunked docs: {self.rechunked_docs} / "
+            f"chunks written: {self.chunks_written} (total: {self.total_chunks})"
         )
 
 
@@ -67,8 +85,23 @@ def plan_changes(
     return plan
 
 
-def ingest(conn: psycopg.Connection, docs_dir: Path) -> IngestPlan:
-    """Sync every Markdown file under `docs_dir` into `documents`, atomically.
+def plan_rechunk(
+    chunks_by_path: Mapping[str, list[Chunk]], stored_hashes: Mapping[str, list[str]]
+) -> dict[str, list[Chunk]]:
+    """Keep the documents whose computed chunks differ from the stored ones. Pure.
+
+    Comparing chunk hashes (not "was the document updated?") also catches
+    documents that were never chunked and changes to the chunker itself.
+    """
+    return {
+        path: chunks
+        for path, chunks in chunks_by_path.items()
+        if [c.content_hash for c in chunks] != stored_hashes.get(path, [])
+    }
+
+
+def ingest(conn: psycopg.Connection, docs_dir: Path) -> IngestReport:
+    """Sync `docs_dir` into `documents` and `chunks`, in one transaction.
 
     `source_path` is relative to the parent of `docs_dir`, so files under
     `data/fastify/docs` are stored as `docs/...`.
@@ -80,12 +113,28 @@ def ingest(conn: psycopg.Connection, docs_dir: Path) -> IngestPlan:
         )
     root = docs_dir.parent
     documents = [load_document(path, root) for path in paths]
+    chunks_by_path = {doc.source_path: chunk_document(doc) for doc in documents}
+
     with conn.transaction():
         ensure_schema(conn)
         plan = plan_changes(documents, fetch_content_hashes(conn))
         upsert_documents(conn, plan.to_insert + plan.to_update)
-        delete_documents(conn, plan.to_delete)
-    return plan
+        delete_documents(conn, plan.to_delete)  # their chunks go via ON DELETE CASCADE
+
+        to_rechunk = plan_rechunk(chunks_by_path, fetch_chunk_hashes(conn))
+        ids = fetch_document_ids(conn, list(to_rechunk))
+        written = replace_chunks(conn, {ids[path]: chunks for path, chunks in to_rechunk.items()})
+        total = count_chunks(conn)
+
+    return IngestReport(
+        inserted=len(plan.to_insert),
+        updated=len(plan.to_update),
+        unchanged=len(plan.unchanged),
+        deleted=len(plan.to_delete),
+        rechunked_docs=len(to_rechunk),
+        chunks_written=written,
+        total_chunks=total,
+    )
 
 
 def main(argv: Sequence[str] | None = None) -> None:
@@ -102,10 +151,10 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     try:
         with psycopg.connect(database_url()) as conn:
-            plan = ingest(conn, args.docs_dir)
+            report = ingest(conn, args.docs_dir)
     except NoMarkdownFilesError as exc:
         parser.exit(1, f"ingest: error: {exc}\n")
-    print(plan.summary())
+    print(report.summary())
 
 
 if __name__ == "__main__":
